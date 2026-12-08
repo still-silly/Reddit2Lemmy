@@ -8,14 +8,14 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use bcrypt::hash;
 use chrono::{DateTime, TimeZone, Utc};
-use diesel::{ExpressionMethods, QueryDsl, delete, insert_into};
+use diesel::{ExpressionMethods, QueryDsl, delete, insert_into, sql_query};
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use gumdrop::Options;
 use indicatif::ProgressBar;
 use lemmy_db_schema::{
     CommunityVisibility, RegistrationMode,
     newtypes::{CommentId, DbUrl, PostId},
-    schema::{comment_like, community, post_like},
+    schema::{comment_like, community, post, post_like},
     source::{
         comment::{Comment, CommentInsertForm, CommentLikeForm},
         community::{Community, CommunityInsertForm},
@@ -91,6 +91,10 @@ struct ImportOptions {
     skip_low_score: bool,
     #[options(help = "cap synthetic voter accounts per post/comment (0 = uncapped)")]
     max_score_voters: Option<usize>,
+    #[options(help = "skip posts whose source ap_id already exists in the database")]
+    skip_existing: bool,
+    #[options(help = "set synchronous_commit = off per transaction for faster bulk seed")]
+    async_commit: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,6 +150,7 @@ struct Importer<'a> {
     pool: &'a ActualDbPool,
     site_view: SiteView,
     communities: HashMap<String, Community>,
+    existing_ap_ids: HashSet<String>,
     options: &'a ImportOptions,
     users: HashMap<String, Person>,
     voters: Vec<Person>,
@@ -159,6 +164,13 @@ impl<'a> Importer<'a> {
         let post: RedditPost = serde_json::from_slice(&contents)
             .with_context(|| format!("failed to parse JSON in {}", path.display()))?;
 
+        if self.options.skip_existing {
+            let ap_id = source_post_url(&post.id)?;
+            if self.existing_ap_ids.contains(ap_id.as_str()) {
+                return Ok(ProcessResult::Skipped);
+            }
+        }
+
         let community_name = if self.options.gen_users_only {
             None
         } else {
@@ -170,11 +182,19 @@ impl<'a> Importer<'a> {
             .await
             .context("failed to obtain a database connection")?;
 
+        let async_commit = self.options.async_commit;
+        let community_name_ref = community_name.as_deref();
         let transaction_result = connection
             .transaction(|connection| {
                 Box::pin(async {
+                    if async_commit {
+                        sql_query("SET LOCAL synchronous_commit = off")
+                            .execute(connection)
+                            .await
+                            .context("failed to set synchronous_commit = off")?;
+                    }
                     let mut transaction_pool = DbPool::Conn(connection);
-                    let community = match community_name.as_deref() {
+                    let community = match community_name_ref {
                         Some(name) => Some(
                             self.get_or_create_community(&mut transaction_pool, name)
                                 .await?,
@@ -623,12 +643,25 @@ async fn run_import(options: ImportOptions) -> Result<()> {
         .map(|community| (community.name.clone(), community))
         .collect();
 
+    let existing_ap_ids: HashSet<String> = if options.skip_existing {
+        let ap_ids = post::table
+            .select(post::ap_id)
+            .load::<DbUrl>(&mut connection)
+            .await
+            .context("failed to load existing post ap_ids")?;
+        info!("Loaded {} existing posts to skip", ap_ids.len());
+        ap_ids.into_iter().map(|u| u.to_string()).collect()
+    } else {
+        HashSet::new()
+    };
+
     let progress = ProgressBar::new(files.len() as u64);
     progress.enable_steady_tick(Duration::from_millis(100));
     let mut importer = Importer {
         pool: &actual_pool,
         site_view,
         communities,
+        existing_ap_ids,
         options: &options,
         users: HashMap::new(),
         voters: Vec::new(),
