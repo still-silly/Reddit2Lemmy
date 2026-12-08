@@ -1,23 +1,25 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use bcrypt::{DEFAULT_COST, hash};
+use bcrypt::hash;
 use chrono::{DateTime, TimeZone, Utc};
 use diesel::{ExpressionMethods, QueryDsl, delete, insert_into};
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use gumdrop::Options;
 use indicatif::ProgressBar;
 use lemmy_db_schema::{
+    CommunityVisibility, RegistrationMode,
     newtypes::{CommentId, DbUrl, PostId},
     schema::{comment_like, community, post_like},
     source::{
         comment::{Comment, CommentInsertForm, CommentLikeForm},
-        community::Community,
+        community::{Community, CommunityInsertForm},
+        local_site::{LocalSite, LocalSiteUpdateForm},
         local_user::{LocalUser, LocalUserInsertForm},
         person::{Person, PersonInsertForm},
         post::{Post, PostInsertForm, PostLikeForm},
@@ -33,6 +35,8 @@ use tokio::fs;
 use url::Url;
 use walkdir::WalkDir;
 
+const MIRROR_USER_BCRYPT_COST: u32 = 4;
+
 #[derive(Debug, Options)]
 struct CommandOptions {
     #[options(help = "print help message")]
@@ -45,7 +49,7 @@ struct CommandOptions {
 
 #[derive(Debug, Options)]
 enum Command {
-    #[options(help = "insert a BDFR JSON archive into a Lemmy database")]
+    #[options(help = "insert a BDFR/arctic-reshift JSON archive into a Lemmy database")]
     Import(ImportOptions),
 }
 
@@ -53,8 +57,12 @@ enum Command {
 struct ImportOptions {
     #[options(help = "print import help message")]
     help: bool,
-    #[options(help = "archive folder path", required)]
-    archive_path: PathBuf,
+    #[options(help = "archive folder path")]
+    archive_path: Option<PathBuf>,
+    #[options(help = "newline-delimited list of JSON files to import")]
+    file_list: Option<PathBuf>,
+    #[options(help = "write failed JSON file paths (one per line) to this file")]
+    failed_list: Option<PathBuf>,
     #[options(help = "only create mirror users; do not insert posts")]
     gen_users_only: bool,
     #[options(help = "force all posts to be not marked NSFW")]
@@ -65,36 +73,66 @@ struct ImportOptions {
     only_progress: bool,
     #[options(help = "compatibility option; imports are always sequential")]
     no_tasks: bool,
-    #[options(help = "map imported authors to this username")]
+    #[options(help = "map imported authors to this single username (plus OP suffix)")]
     username_override: Option<String>,
+    #[options(help = "assign anonymous pseudonyms consistently per post (anon_op, anon_001..)")]
+    anonymize_per_post: bool,
+    #[options(help = "salt used for per-post pseudonym hashing")]
+    anon_salt: Option<String>,
+    #[options(help = "shared pseudonym pool size (default: 250)")]
+    anon_pool_size: Option<usize>,
+    #[options(help = "override target Lemmy community name")]
+    community_override: Option<String>,
+    #[options(help = "create target Lemmy community automatically if missing")]
+    ensure_community: bool,
+    #[options(help = "ensure registrations and federation are disabled in local_site")]
+    close_registrations: bool,
     #[options(help = "skip posts and comment subtrees with a score below 1")]
     skip_low_score: bool,
+    #[options(help = "cap synthetic voter accounts per post/comment (0 = uncapped)")]
+    max_score_voters: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RedditPost {
     title: String,
+    #[serde(default)]
     url: String,
+    #[serde(default)]
     selftext: String,
+    #[serde(default)]
     score: i32,
     permalink: String,
     id: String,
+    #[serde(default = "default_deleted")]
     author: String,
+    #[serde(default)]
     over_18: bool,
+    #[serde(default)]
     locked: bool,
     created_utc: f64,
+    #[serde(default)]
     comments: Vec<RedditComment>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RedditComment {
+    #[serde(default = "default_deleted")]
     author: String,
     id: String,
+    #[serde(default)]
     score: i32,
+    #[serde(default)]
     body: String,
+    #[serde(default)]
     distinguished: Option<String>,
     created_utc: f64,
+    #[serde(default)]
     replies: Vec<RedditComment>,
+}
+
+fn default_deleted() -> String {
+    "[deleted]".to_owned()
 }
 
 #[derive(Default)]
@@ -121,22 +159,10 @@ impl<'a> Importer<'a> {
         let post: RedditPost = serde_json::from_slice(&contents)
             .with_context(|| format!("failed to parse JSON in {}", path.display()))?;
 
-        let community = if self.options.gen_users_only {
+        let community_name = if self.options.gen_users_only {
             None
         } else {
-            let community_name = post
-                .permalink
-                .strip_prefix("/r/")
-                .and_then(|value| value.split('/').next())
-                .filter(|value| !value.is_empty())
-                .map(|value| format!("{value}Mirror"))
-                .ok_or_else(|| anyhow!("{} has no usable subreddit permalink", path.display()))?;
-            Some(
-                self.communities
-                    .get(&community_name)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("Lemmy community does not exist: {community_name}"))?,
-            )
+            Some(self.resolve_community_name(path, &post)?)
         };
 
         let mut pool = DbPool::Pool(self.pool);
@@ -148,6 +174,13 @@ impl<'a> Importer<'a> {
             .transaction(|connection| {
                 Box::pin(async {
                     let mut transaction_pool = DbPool::Conn(connection);
+                    let community = match community_name.as_deref() {
+                        Some(name) => Some(
+                            self.get_or_create_community(&mut transaction_pool, name)
+                                .await?,
+                        ),
+                        None => None,
+                    };
                     self.import_post(&mut transaction_pool, &post, community.as_ref())
                         .await
                 })
@@ -157,13 +190,69 @@ impl<'a> Importer<'a> {
         match transaction_result {
             Ok(result) => Ok(result),
             Err(import_error) => {
-                // The transaction may have rolled back users created while processing this file.
-                // Discard both caches so the next file re-reads database state.
+                // Rollbacks may have reverted cached users, voters, or newly created communities.
                 self.users.clear();
                 self.voters.clear();
+                if let Some(name) = community_name {
+                    let mut pool = DbPool::Pool(self.pool);
+                    if let Ok(mut conn) = get_conn(&mut pool).await {
+                        if let Ok(rows) = community::table.load::<Community>(&mut conn).await {
+                            self.communities =
+                                rows.into_iter().map(|c| (c.name.clone(), c)).collect();
+                        } else {
+                            self.communities.remove(&name);
+                        }
+                    }
+                }
                 Err(import_error).with_context(|| format!("failed to import {}", path.display()))
             }
         }
+    }
+
+    fn resolve_community_name(&self, path: &Path, post: &RedditPost) -> Result<String> {
+        if let Some(ref override_name) = self.options.community_override {
+            let trimmed = override_name.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_owned());
+            }
+        }
+        post.permalink
+            .strip_prefix("/r/")
+            .and_then(|value| value.split('/').next())
+            .filter(|value| !value.is_empty())
+            .map(|value| format!("{value}Mirror"))
+            .ok_or_else(|| anyhow!("{} has no usable subreddit permalink", path.display()))
+    }
+
+    async fn get_or_create_community(
+        &mut self,
+        pool: &mut DbPool<'_>,
+        community_name: &str,
+    ) -> Result<Community> {
+        if let Some(existing) = self.communities.get(community_name) {
+            return Ok(existing.clone());
+        }
+
+        if !self.options.ensure_community {
+            bail!("Lemmy community does not exist: {community_name}");
+        }
+
+        let form = CommunityInsertForm::builder()
+            .name(community_name.to_owned())
+            .title(community_name.to_owned())
+            .public_key(self.site_view.site.public_key.clone())
+            .instance_id(self.site_view.site.instance_id)
+            .local(Some(true))
+            .nsfw(Some(false))
+            .visibility(Some(CommunityVisibility::Public))
+            .build();
+        let created = Community::create(pool, &form)
+            .await
+            .with_context(|| format!("failed to create Lemmy community {community_name}"))?;
+        info!("Created Lemmy community: {community_name}");
+        self.communities
+            .insert(community_name.to_owned(), created.clone());
+        Ok(created)
     }
 
     async fn import_post(
@@ -172,8 +261,17 @@ impl<'a> Importer<'a> {
         post: &RedditPost,
         community: Option<&Community>,
     ) -> Result<ProcessResult> {
+        let pseudonyms = if self.options.anonymize_per_post {
+            let salt = self.options.anon_salt.as_deref().unwrap_or("");
+            let pool_size = self.options.anon_pool_size.unwrap_or(250).max(1);
+            Some(assign_post_pseudonyms(post, salt, pool_size))
+        } else {
+            None
+        };
+
         if self.options.gen_users_only {
-            self.create_users_for_post(pool, post).await?;
+            self.create_users_for_post(pool, post, pseudonyms.as_ref())
+                .await?;
             return Ok(ProcessResult::Imported);
         }
 
@@ -182,16 +280,23 @@ impl<'a> Importer<'a> {
         }
 
         let community = community.ok_or_else(|| anyhow!("no community was resolved for post"))?;
-        let post_author = self.get_or_create_user(pool, &post.author, true).await?;
+        let post_username = resolve_username(
+            &post.author,
+            true,
+            self.options.username_override.as_deref(),
+            pseudonyms.as_ref(),
+        );
+        let post_author = self.get_or_create_named_user(pool, &post_username).await?;
         let published = reddit_timestamp(post.created_utc)?;
         let title = truncate_chars(&post.title, 200);
+        let post_deleted = is_deleted_author(&post.author) && post.selftext == "[deleted]";
         let post_form = PostInsertForm::builder()
             .name(title)
             .creator_id(post_author.id)
             .community_id(community.id)
             .nsfw(Some(!self.options.dont_mark_nsfw && post.over_18))
             .locked(Some(post.locked))
-            .deleted(Some(false))
+            .deleted(Some(post_deleted))
             .removed(Some(false))
             .local(Some(true))
             .url(parse_db_url(&post.url))
@@ -220,9 +325,17 @@ impl<'a> Importer<'a> {
             let parent_path = parent_id
                 .and_then(|id| imported_comments.get(id))
                 .map(|parent| &parent.path);
-            let author_is_op = comment.author == post.author;
+            let author_is_op = !is_deleted_author(&post.author)
+                && !is_deleted_author(&comment.author)
+                && comment.author == post.author;
+            let comment_username = resolve_username(
+                &comment.author,
+                author_is_op,
+                self.options.username_override.as_deref(),
+                pseudonyms.as_ref(),
+            );
             let author = self
-                .get_or_create_user(pool, &comment.author, author_is_op)
+                .get_or_create_named_user(pool, &comment_username)
                 .await?;
             let comment_form = CommentInsertForm::builder()
                 .creator_id(author.id)
@@ -230,7 +343,7 @@ impl<'a> Importer<'a> {
                 .content(comment.body.clone())
                 .published(Some(reddit_timestamp(comment.created_utc)?))
                 .deleted(Some(comment.body == "[deleted]"))
-                .removed(Some(false))
+                .removed(Some(comment.body == "[removed]"))
                 .local(Some(true))
                 .distinguished(Some(comment.distinguished.is_some()))
                 .ap_id(Some(source_comment_url(&post.id, &comment.id)?.into()))
@@ -253,60 +366,40 @@ impl<'a> Importer<'a> {
         &mut self,
         pool: &mut DbPool<'_>,
         post: &RedditPost,
+        pseudonyms: Option<&HashMap<String, String>>,
     ) -> Result<()> {
-        self.get_or_create_user(pool, &post.author, true).await?;
+        let post_username = resolve_username(
+            &post.author,
+            true,
+            self.options.username_override.as_deref(),
+            pseudonyms,
+        );
+        self.get_or_create_named_user(pool, &post_username).await?;
+
         let mut comments = Vec::new();
         flatten_comments(&post.comments, None, false, &mut comments);
         for (_, comment) in comments {
-            self.get_or_create_user(pool, &comment.author, comment.author == post.author)
-                .await?;
+            let is_op = !is_deleted_author(&post.author)
+                && !is_deleted_author(&comment.author)
+                && comment.author == post.author;
+            let username = resolve_username(
+                &comment.author,
+                is_op,
+                self.options.username_override.as_deref(),
+                pseudonyms,
+            );
+            self.get_or_create_named_user(pool, &username).await?;
         }
         Ok(())
     }
 
-    async fn get_or_create_user(
-        &mut self,
-        pool: &mut DbPool<'_>,
-        source_username: &str,
-        is_op: bool,
-    ) -> Result<Person> {
-        let username = imported_username(
-            source_username,
-            self.options.username_override.as_deref(),
-            is_op,
-        );
-
-        if let Some(user) = self.users.get(&username) {
-            return Ok(user.clone());
-        }
-
-        if let Some(user) = Person::read_from_name(pool, &username, false)
-            .await
-            .context("failed to look up imported user")?
-        {
-            self.users.insert(username, user.clone());
-            return Ok(user);
-        }
-
-        let person_form = PersonInsertForm::new(
-            username.clone(),
-            self.site_view.site.public_key.clone(),
-            self.site_view.site.instance_id,
-        );
-        let user = Person::create(pool, &person_form)
-            .await
-            .with_context(|| format!("failed to create imported user {username}"))?;
-
-        let random_password = random_string(32);
-        let password_hash = hash(random_password, DEFAULT_COST)
-            .context("failed to hash generated imported-user password")?;
-        let local_user_form = LocalUserInsertForm::new(user.id, password_hash);
-        LocalUser::create(pool, &local_user_form, vec![])
-            .await
-            .with_context(|| format!("failed to create local user record for {username}"))?;
-
-        self.users.insert(username, user.clone());
-        Ok(user)
+    fn effective_voter_count(&self, score: i32) -> Result<usize> {
+        let raw = usize::try_from(score.unsigned_abs())
+            .context("score is too large to represent")?;
+        Ok(match self.options.max_score_voters {
+            Some(cap) if cap > 0 => raw.min(cap),
+            _ => raw,
+        })
     }
 
     async fn ensure_voters(&mut self, pool: &mut DbPool<'_>, count: usize) -> Result<()> {
@@ -329,7 +422,7 @@ impl<'a> Importer<'a> {
 
         if let Some(user) = Person::read_from_name(pool, username, false)
             .await
-            .context("failed to look up synthetic voter")?
+            .context("failed to look up mirror user")?
         {
             self.users.insert(username.to_owned(), user.clone());
             return Ok(user);
@@ -342,10 +435,10 @@ impl<'a> Importer<'a> {
         );
         let user = Person::create(pool, &person_form)
             .await
-            .with_context(|| format!("failed to create synthetic voter {username}"))?;
+            .with_context(|| format!("failed to create mirror user {username}"))?;
         let random_password = random_string(32);
-        let password_hash = hash(random_password, DEFAULT_COST)
-            .context("failed to hash generated voter password")?;
+        let password_hash = hash(random_password, MIRROR_USER_BCRYPT_COST)
+            .context("failed to hash generated mirror user password")?;
         let local_user_form = LocalUserInsertForm::new(user.id, password_hash);
         LocalUser::create(pool, &local_user_form, vec![])
             .await
@@ -360,8 +453,7 @@ impl<'a> Importer<'a> {
         post_id: PostId,
         score: i32,
     ) -> Result<()> {
-        let count = usize::try_from(score.unsigned_abs())
-            .context("post score is too large to represent")?;
+        let count = self.effective_voter_count(score)?;
         self.ensure_voters(pool, count).await?;
         let connection = &mut get_conn(pool).await?;
         let stale_voter_ids: Vec<_> = self.voters[count..].iter().map(|user| user.id).collect();
@@ -406,8 +498,7 @@ impl<'a> Importer<'a> {
         post_id: PostId,
         score: i32,
     ) -> Result<()> {
-        let count = usize::try_from(score.unsigned_abs())
-            .context("comment score is too large to represent")?;
+        let count = self.effective_voter_count(score)?;
         self.ensure_voters(pool, count).await?;
         let connection = &mut get_conn(pool).await?;
         let stale_voter_ids: Vec<_> = self.voters[count..].iter().map(|user| user.id).collect();
@@ -464,16 +555,18 @@ async fn main() -> Result<()> {
 
     match options.command {
         Some(Command::Import(import_options)) => run_import(import_options).await,
-        None => bail!("no command supplied; use import <archive-path>"),
+        None => bail!("no command supplied; use import --archive-path <dir> or --file-list <file>"),
     }
 }
 
 async fn run_import(options: ImportOptions) -> Result<()> {
-    if !options.archive_path.is_dir() {
-        bail!(
-            "archive path is not a directory: {}",
-            options.archive_path.display()
-        );
+    if options.archive_path.is_none() && options.file_list.is_none() {
+        bail!("provide either --archive-path <dir> or --file-list <path>");
+    }
+    if let Some(ref archive_path) = options.archive_path
+        && !archive_path.is_dir()
+    {
+        bail!("archive path is not a directory: {}", archive_path.display());
     }
     if options.no_tasks {
         info!("imports are processed sequentially; --no-tasks is retained for compatibility");
@@ -485,12 +578,15 @@ async fn run_import(options: ImportOptions) -> Result<()> {
     require_env("LEMMY_INITIALIZE_WITH_DEFAULT_SETTINGS")?;
     require_env("LEMMY_DATABASE_URL")?;
 
-    let files = collect_archive_files(&options.archive_path)?;
+    let files = if let Some(ref list_path) = options.file_list {
+        collect_listed_files(list_path).await?
+    } else {
+        collect_archive_files(options.archive_path.as_ref().unwrap())?
+    };
+
     if files.is_empty() {
-        bail!(
-            "no JSON files found under {}",
-            options.archive_path.display()
-        );
+        info!("no JSON files to import");
+        return Ok(());
     }
 
     info!("connecting to Lemmy database");
@@ -498,6 +594,20 @@ async fn run_import(options: ImportOptions) -> Result<()> {
         .await
         .map_err(|error| anyhow!("failed to create Lemmy database pool: {error:?}"))?;
     let mut db_pool = DbPool::Pool(&actual_pool);
+
+    if options.close_registrations {
+        let update_form = LocalSiteUpdateForm {
+            registration_mode: Some(RegistrationMode::Closed),
+            federation_enabled: Some(false),
+            enable_nsfw: Some(true),
+            ..Default::default()
+        };
+        LocalSite::update(&mut db_pool, &update_form)
+            .await
+            .context("failed to lock down local_site (registration_mode=Closed, federation_enabled=false)")?;
+        info!("Verified local_site settings: registration_mode=Closed, federation_enabled=false, enable_nsfw=true");
+    }
+
     let site_view = SiteView::read_local(&mut db_pool)
         .await
         .context("failed to read local Lemmy site")?
@@ -524,6 +634,7 @@ async fn run_import(options: ImportOptions) -> Result<()> {
         voters: Vec::new(),
     };
     let mut stats = ImportStats::default();
+    let mut failed_paths = Vec::new();
 
     for path in files {
         match importer.process_file(&path).await {
@@ -531,12 +642,24 @@ async fn run_import(options: ImportOptions) -> Result<()> {
             Ok(ProcessResult::Skipped) => stats.skipped += 1,
             Err(import_error) => {
                 stats.failed += 1;
+                failed_paths.push(path.display().to_string());
                 error!("{import_error:#} (file: {})", path.display());
             }
         }
         progress.inc(1);
     }
     progress.finish();
+
+    if let Some(ref failed_list_path) = options.failed_list {
+        let content = if failed_paths.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", failed_paths.join("\n"))
+        };
+        fs::write(failed_list_path, content)
+            .await
+            .with_context(|| format!("failed to write {}", failed_list_path.display()))?;
+    }
 
     info!(
         "import complete: {} succeeded, {} skipped, {} failed",
@@ -562,6 +685,18 @@ fn init_logging(verbose: bool, only_progress: bool) {
 
 fn require_env(name: &str) -> Result<String> {
     env::var(name).with_context(|| format!("set {name} before running the importer"))
+}
+
+async fn collect_listed_files(list_path: &Path) -> Result<Vec<PathBuf>> {
+    let content = fs::read_to_string(list_path)
+        .await
+        .with_context(|| format!("failed to read file list {}", list_path.display()))?;
+    Ok(content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect())
 }
 
 fn collect_archive_files(path: &Path) -> Result<Vec<PathBuf>> {
@@ -597,20 +732,117 @@ fn flatten_comments<'a>(
     }
 }
 
-fn reddit_timestamp(seconds: f64) -> Result<DateTime<Utc>> {
-    if !seconds.is_finite() {
-        bail!("Reddit timestamp is not finite: {seconds}");
-    }
-    let seconds = seconds.trunc();
-    if seconds < i64::MIN as f64 || seconds > i64::MAX as f64 {
-        bail!("Reddit timestamp is out of range: {seconds}");
-    }
-    Utc.timestamp_opt(seconds as i64, 0)
-        .single()
-        .ok_or_else(|| anyhow!("invalid Reddit timestamp: {seconds}"))
+fn is_deleted_author(author: &str) -> bool {
+    let trimmed = author.trim();
+    trimmed.is_empty() || trimmed == "[deleted]" || trimmed == "[removed]"
 }
 
-fn imported_username(source: &str, override_username: Option<&str>, is_op: bool) -> String {
+fn is_automod(author: &str) -> bool {
+    author.eq_ignore_ascii_case("AutoModerator")
+}
+
+fn assign_post_pseudonyms(
+    post: &RedditPost,
+    salt: &str,
+    pool_size: usize,
+) -> HashMap<String, String> {
+    let mut earliest: HashMap<&str, (f64, &str)> = HashMap::new();
+    collect_author_first_seen(&post.comments, &mut earliest);
+
+    let mut authors: Vec<(&str, f64, &str)> = earliest
+        .into_iter()
+        .filter(|(author, _)| {
+            !is_deleted_author(author)
+                && !is_automod(author)
+                && (is_deleted_author(&post.author) || *author != post.author)
+        })
+        .map(|(author, (ts, id))| (author, ts, id))
+        .collect();
+
+    authors.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| a.2.cmp(b.2))
+            .then_with(|| a.0.cmp(b.0))
+    });
+
+    let mut used_slots = HashSet::new();
+    let mut mapping = HashMap::new();
+    let mut overflow_slot = pool_size + 1;
+
+    for (author, _, _) in authors {
+        let start = (salted_hash_u64(salt, &post.id, author) as usize % pool_size) + 1;
+        let mut chosen = None;
+        for offset in 0..pool_size {
+            let candidate = ((start - 1 + offset) % pool_size) + 1;
+            if used_slots.insert(candidate) {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        let slot = chosen.unwrap_or_else(|| {
+            while !used_slots.insert(overflow_slot) {
+                overflow_slot += 1;
+            }
+            overflow_slot
+        });
+        mapping.insert(author.to_owned(), format!("anon_{slot:03}"));
+    }
+
+    mapping
+}
+
+fn collect_author_first_seen<'a>(
+    comments: &'a [RedditComment],
+    earliest: &mut HashMap<&'a str, (f64, &'a str)>,
+) {
+    for comment in comments {
+        let entry = earliest
+            .entry(comment.author.as_str())
+            .or_insert((comment.created_utc, comment.id.as_str()));
+        if comment.created_utc < entry.0
+            || (comment.created_utc == entry.0 && comment.id.as_str() < entry.1)
+        {
+            *entry = (comment.created_utc, comment.id.as_str());
+        }
+        collect_author_first_seen(&comment.replies, earliest);
+    }
+}
+
+fn salted_hash_u64(salt: &str, post_id: &str, author: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in [salt.as_bytes(), b":", post_id.as_bytes(), b":", author.as_bytes()] {
+        for &byte in part {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
+
+fn resolve_username(
+    source: &str,
+    is_op: bool,
+    override_username: Option<&str>,
+    pseudonyms: Option<&HashMap<String, String>>,
+) -> String {
+    if let Some(pseudonyms) = pseudonyms {
+        if is_deleted_author(source) {
+            return "anon_deleted".to_owned();
+        }
+        if is_automod(source) {
+            return "anon_automod".to_owned();
+        }
+        if is_op {
+            return "anon_op".to_owned();
+        }
+        if let Some(label) = pseudonyms.get(source) {
+            return label.clone();
+        }
+        // Fallback for unexpected callers outside comment tree
+        let slot = (salted_hash_u64("", "fallback", source) as usize % 250) + 1;
+        return format!("anon_{slot:03}");
+    }
+
     if let Some(override_username) = override_username {
         let suffix = if is_op { " OP" } else { "" };
         return fit_username(&format!("{override_username}{suffix}"));
@@ -628,6 +860,19 @@ fn imported_username(source: &str, override_username: Option<&str>, is_op: bool)
         .collect();
     let base = if cleaned.is_empty() { "user" } else { &cleaned };
     fit_username(&format!("{base}-mirror"))
+}
+
+fn reddit_timestamp(seconds: f64) -> Result<DateTime<Utc>> {
+    if !seconds.is_finite() {
+        bail!("Reddit timestamp is not finite: {seconds}");
+    }
+    let seconds = seconds.trunc();
+    if seconds < i64::MIN as f64 || seconds > i64::MAX as f64 {
+        bail!("Reddit timestamp is out of range: {seconds}");
+    }
+    Utc.timestamp_opt(seconds as i64, 0)
+        .single()
+        .ok_or_else(|| anyhow!("invalid Reddit timestamp: {seconds}"))
 }
 
 fn fit_username(value: &str) -> String {
@@ -672,4 +917,86 @@ fn source_comment_url(post_id: &str, comment_id: &str) -> Result<Url> {
         "https://reddit2lemmy.invalid/import/post/{post_id}/comment/{comment_id}"
     ))
     .context("invalid Reddit comment ID for source URL")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_post() -> RedditPost {
+        RedditPost {
+            title: "Hello".into(),
+            url: "https://example.com".into(),
+            selftext: "Body".into(),
+            score: 10,
+            permalink: "/r/estrogel/comments/p1/hello/".into(),
+            id: "p1".into(),
+            author: "alice".into(),
+            over_18: false,
+            locked: false,
+            created_utc: 1700000000.0,
+            comments: vec![
+                RedditComment {
+                    author: "bob".into(),
+                    id: "c1".into(),
+                    score: 5,
+                    body: "hi".into(),
+                    distinguished: None,
+                    created_utc: 1700000010.0,
+                    replies: vec![RedditComment {
+                        author: "alice".into(),
+                        id: "c2".into(),
+                        score: 3,
+                        body: "thanks".into(),
+                        distinguished: None,
+                        created_utc: 1700000020.0,
+                        replies: vec![],
+                    }],
+                },
+                RedditComment {
+                    author: "carol".into(),
+                    id: "c3".into(),
+                    score: 0,
+                    body: "low score".into(),
+                    distinguished: None,
+                    created_utc: 1700000030.0,
+                    replies: vec![],
+                },
+                RedditComment {
+                    author: "[deleted]".into(),
+                    id: "c4".into(),
+                    score: 1,
+                    body: "[deleted]".into(),
+                    distinguished: None,
+                    created_utc: 1700000040.0,
+                    replies: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn per_post_pseudonyms_are_consistent_and_unlinkable() {
+        let mut p1 = sample_post();
+        let map1 = assign_post_pseudonyms(&p1, "secret", 250);
+        assert_ne!(map1["bob"], map1["carol"]);
+        assert!(!map1.contains_key("alice"));
+        assert!(!map1.contains_key("[deleted]"));
+
+        // Same author on a different post gets a different pseudonym.
+        p1.id = "p2".into();
+        let map2 = assign_post_pseudonyms(&p1, "secret", 250);
+        assert_ne!(map1["bob"], map2["bob"]);
+
+        // OP resolves to anon_op, deleted resolves to anon_deleted.
+        assert_eq!(resolve_username("alice", true, None, Some(&map1)), "anon_op");
+        assert_eq!(
+            resolve_username("[deleted]", false, None, Some(&map1)),
+            "anon_deleted"
+        );
+        assert_eq!(
+            resolve_username("AutoModerator", false, None, Some(&map1)),
+            "anon_automod"
+        );
+    }
 }
