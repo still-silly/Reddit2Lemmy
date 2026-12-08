@@ -75,7 +75,7 @@ struct ImportOptions {
     no_tasks: bool,
     #[options(help = "map imported authors to this single username (plus OP suffix)")]
     username_override: Option<String>,
-    #[options(help = "assign anonymous pseudonyms consistently per post (anon_op, anon_001..)")]
+    #[options(help = "assign anonymous pseudonyms consistently per post (nona_op, nona_001..)")]
     anonymize_per_post: bool,
     #[options(help = "salt used for per-post pseudonym hashing")]
     anon_salt: Option<String>,
@@ -818,7 +818,7 @@ fn assign_post_pseudonyms(
             }
             overflow_slot
         });
-        mapping.insert(author.to_owned(), format!("anon_{slot:03}"));
+        mapping.insert(author.to_owned(), format!("nona_{slot:03}"));
     }
 
     mapping
@@ -860,20 +860,20 @@ fn resolve_username(
 ) -> String {
     if let Some(pseudonyms) = pseudonyms {
         if is_deleted_author(source) {
-            return "anon_deleted".to_owned();
+            return "nona_deleted".to_owned();
         }
         if is_automod(source) {
-            return "anon_automod".to_owned();
+            return "nona_automod".to_owned();
         }
         if is_op {
-            return "anon_op".to_owned();
+            return "nona_op".to_owned();
         }
         if let Some(label) = pseudonyms.get(source) {
             return label.clone();
         }
         // Fallback for unexpected callers outside comment tree
         let slot = (salted_hash_u64("", "fallback", source) as usize % 250) + 1;
-        return format!("anon_{slot:03}");
+        return format!("nona_{slot:03}");
     }
 
     if let Some(override_username) = override_username {
@@ -1021,15 +1021,15 @@ mod tests {
         let map2 = assign_post_pseudonyms(&p1, "secret", 250);
         assert_ne!(map1["bob"], map2["bob"]);
 
-        // OP resolves to anon_op, deleted resolves to anon_deleted.
-        assert_eq!(resolve_username("alice", true, None, Some(&map1)), "anon_op");
+        // OP resolves to nona_op, deleted resolves to nona_deleted.
+        assert_eq!(resolve_username("alice", true, None, Some(&map1)), "nona_op");
         assert_eq!(
             resolve_username("[deleted]", false, None, Some(&map1)),
-            "anon_deleted"
+            "nona_deleted"
         );
         assert_eq!(
             resolve_username("AutoModerator", false, None, Some(&map1)),
-            "anon_automod"
+            "nona_automod"
         );
     }
 }
