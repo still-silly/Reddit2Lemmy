@@ -29,7 +29,7 @@ use lemmy_db_schema::{
 };
 use lemmy_db_views::structs::SiteView;
 use log::{LevelFilter, error, info};
-use rand::{Rng, distr::Alphanumeric};
+use rand::{RngExt, distr::Alphanumeric};
 use serde::Deserialize;
 use tokio::fs;
 use url::Url;
